@@ -80,6 +80,23 @@ _PATTERNS: list[tuple[str, str]] = [
         "Your branch is behind",
         "本地分支落后于远端；可先 op=pull。",
     ),
+    (
+        "non-fast-forward",
+        "远端分支上有你本地没有的提交；换 slug 开新分支，或 op=rebase 到远端 tip。"
+        + "只有确认那条分支是自己的，才能 push force=true。",
+    ),
+    (
+        "protected branch",
+        "远端是保护分支，禁止直接推送；只能推 <type>/<slug> 工作分支。",
+    ),
+    (
+        "GH006",
+        "远端保护规则拒绝写入：main/master 不允许直接推送，走 PR。",
+    ),
+    (
+        "remote: Permission to",
+        "账号/token 对目标仓库没有写权限；检查 fine-grained PAT 的仓库范围与 Contents: Write。",
+    ),
 ]
 
 @dataclass

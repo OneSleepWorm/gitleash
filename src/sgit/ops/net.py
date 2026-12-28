@@ -1,6 +1,6 @@
-"""网络操作：clone 在 write 里；这里只剩 fetch / ls_remote / pull。
+"""网络读操作：clone 在 write 里；这里只剩 fetch / ls_remote / pull。
 
-push 不实现：发布权在人，sgit 进程只带只读凭据，物理上也不具备写权限。
+远端写（push 与 PR）不在这里，集中在 ops/pr.py：那道口子要过白名单与撞名探测。
 """
 
 from __future__ import annotations

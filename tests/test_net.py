@@ -1,6 +1,6 @@
-"""网络 op 测试：以本地 bare 仓库充当远端，覆盖 clone / fetch / pull。
+"""网络读 op 测试：以本地 bare 仓库充当远端，覆盖 clone / fetch / pull。
 
-sgit 不提供 push，播种远端时直接用 git。
+远端写（push 与 PR）见 test_pr.py。
 """
 
 from __future__ import annotations
@@ -63,9 +63,3 @@ def test_pull_conflict_returns_file_list(sandbox, call, seeded_remote):
     out = call("pull", repo="agents/a2/proj", branch="feat/sync")
     assert "conflict" in out or "冲突文件: 1" in out
     assert "a.txt" in out
-
-
-def test_push_is_not_an_op(sandbox, call):
-    out = call("push", branch="feat/x")
-    assert "[error] unknown op" in out
-    assert "push" not in out.split("可用 op: ")[1]
