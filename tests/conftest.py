@@ -26,8 +26,6 @@ def sandbox(tmp_path, monkeypatch) -> Path:
     root = tmp_path / "root"
     root.mkdir()
     monkeypatch.setenv("SGIT_ROOT", str(root))
-    monkeypatch.setenv("SGIT_PROFILE", "dev")
-    monkeypatch.delenv("SGIT_PERMISSIONS", raising=False)
     return root
 
 
@@ -43,10 +41,12 @@ def call():
 
 @pytest.fixture
 def repo(sandbox, call) -> Path:
+    """与真实流程一致：主干只承载初始提交，工作提交都发生在工作分支上。"""
     call("init", branch="main")
     (sandbox / "a.txt").write_text("hello\n", encoding="utf-8")
     call("add")
-    call("commit", message="init")
+    call("commit", message="chore: init")
+    call("switch", branch="chore/work", start_point="main")
     return sandbox
 
 

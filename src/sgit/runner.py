@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .config import Config
 
-# 每次调用都注入的 git 全局参数：关颜色、关 pager、路径不转义
+# 每次调用都注入的 git 全局参数：只保证输出确定性（不涉安全策略）
 _GLOBAL_FLAGS = [
     "-c",
     "color.ui=false",
@@ -22,7 +22,29 @@ _GLOBAL_FLAGS = [
     "core.pager=cat",
     "-c",
     "advice.detachedHead=false",
+    # 后台 gc 会让同一条命令的耗时抖动，关掉换取可复现
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
+    # pull 一律 merge，行为固定；ext 传输默认关闭
+    "-c",
+    "pull.rebase=false",
+    "-c",
+    "protocol.ext.allow=never",
 ]
+
+# 这些变量能把 git 指向别的仓库，必须清掉：命令只作用于 -C 指定的目录
+_SCRUB_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+)
 
 _STDERR_CAP = 8000
 
@@ -59,6 +81,8 @@ def truncate(text: str, max_chars: int) -> tuple[str, bool]:
 
 def _build_env(read_only: bool) -> dict[str, str]:
     env = dict(os.environ)
+    for key in _SCRUB_ENV:
+        env.pop(key, None)
     env.update(
         {
             "GIT_TERMINAL_PROMPT": "0",  # 绝不停下来等输入

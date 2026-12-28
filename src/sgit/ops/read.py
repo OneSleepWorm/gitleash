@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from .. import policy
 from ..config import Config
 from ..errors import Diagnosis, diagnose
 from ..format import parse_status, render, render_status
-from ..repo import resolve_path
+from ..repo import current_branch, head_exists, ref_exists, resolve_path
 from ..runner import run_git
 
 EMPTY_REPO_HINT = "空仓库：尚无任何提交；先 add + commit。"
@@ -101,3 +102,111 @@ def branch_list(p, cfg: Config) -> str:
 
 def tag_list(p, cfg: Config) -> str:
     return _finish(cfg, "tag_list", ["tag", "-n"], repo=resolve_path(cfg, p.repo))
+
+
+def _resolve_base(cfg: Config, repo, ref: str | None) -> str | None:
+    if ref:
+        return ref if ref_exists(cfg, repo, ref) else None
+    for name in cfg.protected:
+        if ref_exists(cfg, repo, name):
+            return name
+    return None
+
+
+def check(p, cfg: Config) -> str:
+    """交回前自检：这个分支能不能直接开 PR。"""
+    repo = resolve_path(cfg, p.repo)
+    if not head_exists(cfg, repo):
+        return "[check] rejected · policy 1 项不合规\n  - [repo-empty] 仓库还没有任何提交，无法交回。"
+
+    branch = current_branch(cfg, repo)
+    violations: list[policy.Violation] = []
+
+    if branch is None:
+        violations.append(
+            policy.Violation("branch-detached", "block", "当前处于 detached HEAD。", "先 switch 到命名分支。")
+        )
+    elif policy.is_protected(branch, cfg.protected):
+        violations.append(
+            policy.Violation(
+                "branch-protected",
+                "block",
+                f"{branch} 是保护分支，不能作为 PR 的来源分支。",
+                'switch branch="feat/描述" start_point="..."。',
+            )
+        )
+    else:
+        violations += policy.check_branch_name(branch, cfg.protected)
+
+    base = _resolve_base(cfg, repo, p.ref)
+    changed: list[str] = []
+    subjects: list[str] = []
+    if base is None:
+        violations.append(
+            policy.Violation(
+                "base-missing",
+                "block",
+                f"找不到基线分支（{p.ref or '/'.join(cfg.protected)}）。",
+                "用 ref 指定基线，或先 fetch 再查。",
+            )
+        )
+    elif branch:
+        log = run_git(
+            cfg, "check", ["log", "-n200", "--pretty=format:%s", f"{base}..HEAD"], repo=repo, read_only=True
+        )
+        subjects = [line for line in log.stdout.splitlines() if line.strip()]
+        for subject in subjects:
+            for item in policy.blocked(policy.check_commit_message(subject)):
+                violations.append(
+                    policy.Violation(
+                        "msg-invalid", "block", f'提交 "{subject}" 不合规：{item.message}', item.fix
+                    )
+                )
+
+        merges = run_git(
+            cfg, "check", ["rev-list", "--merges", "-n1", f"{base}..HEAD"], repo=repo, read_only=True
+        )
+        if merges.stdout.strip():
+            violations.append(
+                policy.Violation(
+                    "history-merge",
+                    "block",
+                    f"历史含 merge commit（对比 {base}），要求线性。",
+                    f"op=rebase ref={base} 后重新检查。",
+                )
+            )
+
+        diff = run_git(cfg, "check", ["diff", "--name-only", f"{base}...HEAD"], repo=repo, read_only=True)
+        changed = [line for line in diff.stdout.splitlines() if line.strip()]
+        if not changed:
+            violations.append(
+                policy.Violation("empty-diff", "block", f"与 {base} 没有任何差异。", "先提交改动。")
+            )
+
+    status = run_git(cfg, "status", ["status", "--porcelain=v2"], repo=repo, read_only=True)
+    info = parse_status(status.stdout)
+    if info.untracked:
+        violations.append(
+            policy.Violation(
+                "untracked",
+                "warn",
+                f"有 {len(info.untracked)} 个未跟踪文件未纳入提交。",
+                "确认是否 add；不需要则写进 .gitignore。",
+            )
+        )
+    if info.staged or info.unstaged:
+        violations.append(
+            policy.Violation("dirty", "warn", "工作区有未提交改动。", "交回前先提交或 stash。")
+        )
+
+    body = "\n".join(
+        [
+            f"分支: {branch or '(detached)'}",
+            f"基线: {base or '(未找到)'}",
+            f"提交: {len(subjects)} 个",
+            f"变更文件: {len(changed)} 个",
+        ]
+    )
+    if policy.blocked(violations):
+        return policy.rejected("check", violations) + "\n" + body
+    return policy.annotate(f"[check] ok · 可交回\n{body}", violations)

@@ -32,26 +32,25 @@ def test_default_add_stages_everything(repo, call):
 
 
 def test_branch_create_and_switch(repo, call):
-    assert "[branch_create] ok" in call("branch_create", branch="feat")
-    assert "feat" in call("branch_list")
-    out = call("switch", branch="dev", start_point="feat")
+    assert "[branch_create] ok" in call("branch_create", branch="feat/alpha")
+    assert "feat/alpha" in call("branch_list")
+    out = call("switch", branch="chore/dev", start_point="feat/alpha")
     assert "[switch] ok" in out
-    assert "分支: dev" in call("status")
+    assert "分支: chore/dev" in call("status")
 
 
 def test_conflict_merge_and_abort(repo, call):
-    call("branch_create", branch="feat")
-    call("switch", branch="feat")
+    call("switch", branch="feat/alpha", start_point="chore/work")
     (repo / "a.txt").write_text("feat\n", encoding="utf-8")
     call("add")
-    call("commit", message="feat change")
+    call("commit", message="feat: alpha change")
 
-    call("switch", branch="main")
-    (repo / "a.txt").write_text("main\n", encoding="utf-8")
+    call("switch", branch="chore/other", start_point="chore/work")
+    (repo / "a.txt").write_text("other\n", encoding="utf-8")
     call("add")
-    call("commit", message="main change")
+    call("commit", message="chore: other change")
 
-    out = call("merge", ref="feat")
+    out = call("merge", ref="feat/alpha")
     assert "conflict" in out
     assert "冲突文件: 1" in out
     assert "a.txt" in out
@@ -84,7 +83,7 @@ def test_unicode_and_space_path(repo, call):
     (repo / name).write_text("内容\n", encoding="utf-8")
     call("add", paths=[name])
     assert name in call("status")
-    call("commit", message=f"add {name}")
+    call("commit", message=f"docs: 添加 {name}")
     assert name in call("ls_files")
 
 
@@ -126,10 +125,10 @@ def test_missing_required_param(repo, call):
 def test_rm_and_mv(repo, call):
     (repo / "old.txt").write_text("x\n", encoding="utf-8")
     call("add")
-    call("commit", message="add old")
+    call("commit", message="chore: add old")
     assert "[mv] ok" in call("mv", paths=["old.txt", "new.txt"])
     assert (repo / "new.txt").exists()
-    call("commit", message="rename")
+    call("commit", message="chore: rename old")
     assert "[rm] ok" in call("rm", paths=["new.txt"])
     assert not (repo / "new.txt").exists()
 
@@ -137,7 +136,7 @@ def test_rm_and_mv(repo, call):
 def test_clean_ignored_when_force(repo, call):
     (repo / ".gitignore").write_text("build/\n", encoding="utf-8")
     call("add")
-    call("commit", message="ignore")
+    call("commit", message="chore: ignore build dir")
     (repo / "build").mkdir()
     (repo / "build/out.bin").write_text("x", encoding="utf-8")
     call("clean")
@@ -168,9 +167,9 @@ def test_tag_lifecycle(repo, call):
 
 
 def test_branch_delete(repo, call):
-    call("branch_create", branch="tmp")
-    assert "[branch_delete] ok" in call("branch_delete", branch="tmp")
-    assert "tmp" not in call("branch_list")
+    call("branch_create", branch="chore/tmp")
+    assert "[branch_delete] ok" in call("branch_delete", branch="chore/tmp")
+    assert "chore/tmp" not in call("branch_list")
 
 
 def test_stash_drop(repo, call):
@@ -194,7 +193,7 @@ def test_diff_and_log_with_paths(repo, call):
     out = call("diff", paths=["a.txt"])
     assert "changed" in out and "b.txt" not in out
     call("add")
-    call("commit", message="touch a and b")
+    call("commit", message="chore: touch a and b")
     assert "a.txt" in call("log", paths=["a.txt"], stat=True)
 
 
@@ -202,10 +201,10 @@ def test_partial_commit_with_paths(repo, call):
     (repo / "a.txt").write_text("part\n", encoding="utf-8")
     (repo / "other.txt").write_text("other\n", encoding="utf-8")
     call("add")
-    out = call("commit", message="only a", paths=["a.txt"])
+    out = call("commit", message="chore: only a", paths=["a.txt"])
     assert "[commit] ok" in out
     assert "other.txt" in call("status")  # 未被提交的文件仍在暂存区
-    assert "only a" in git(repo, "log", "-1", "--pretty=%s").stdout
+    assert "chore: only a" in git(repo, "log", "-1", "--pretty=%s").stdout
 
 
 def test_show_stat(repo, call):
@@ -216,7 +215,7 @@ def test_show_stat(repo, call):
 def test_reset_soft_keeps_changes(repo, call):
     (repo / "a.txt").write_text("second\n", encoding="utf-8")
     call("add")
-    call("commit", message="second")
+    call("commit", message="chore: second")
     assert "[reset] ok" in call("reset", mode="soft", ref="HEAD~1")
     assert "暂存: 1 个" in call("status")
 

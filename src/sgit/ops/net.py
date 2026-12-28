@@ -1,4 +1,7 @@
-"""网络操作：fetch / ls_remote / push / pull（受 network 权限档位约束）。"""
+"""网络操作：clone 在 write 里；这里只剩 fetch / ls_remote / pull。
+
+push 不实现：发布权在人，sgit 进程只带只读凭据，物理上也不具备写权限。
+"""
 
 from __future__ import annotations
 
@@ -13,11 +16,11 @@ from ..runner import run_git
 
 def _finish(cfg: Config, op: str, args: list[str], *, repo: Path) -> str:
     result = run_git(cfg, op, args, repo=repo)
-    return render(result, diagnose(result))
+    return render(result, diagnose(result), repo=str(repo))
 
 
 def fetch(p, cfg: Config) -> str:
-    args = ["fetch", p.remote]
+    args = ["fetch", "--prune", p.remote]
     if p.branch:
         args.append(p.branch)
     return _finish(cfg, "fetch", args, repo=resolve_path(cfg, p.repo))
@@ -30,18 +33,6 @@ def ls_remote(p, cfg: Config) -> str:
     return _finish(cfg, "ls_remote", ["ls-remote", "--heads", target], repo=resolve_path(cfg, p.repo))
 
 
-def push(p, cfg: Config) -> str:
-    args = ["push", "--porcelain"]
-    if p.branch:
-        args.append("-u")
-    if p.force:
-        args.append("--force")
-    args.append(p.remote)
-    if p.branch:
-        args.append(p.branch)
-    return _finish(cfg, "push", args, repo=resolve_path(cfg, p.repo))
-
-
 def pull(p, cfg: Config) -> str:
     args = ["pull", "--no-rebase", "--no-edit", p.remote]
     if p.branch:
@@ -50,10 +41,10 @@ def pull(p, cfg: Config) -> str:
     result = run_git(cfg, "pull", args, repo=repo)
     diagnosis = diagnose(result)
     if result.exit_code == 0 or diagnosis.kind != "conflict":
-        return render(result, diagnosis)
+        return render(result, diagnosis, repo=str(repo))
 
     status = run_git(cfg, "status", ["status", "--porcelain=v2"], repo=repo, read_only=True)
     conflicts = parse_conflicts(status.stdout)
     body = f"冲突文件: {len(conflicts)}" + "".join(f"\n  {path}" for path in conflicts)
     body += "\n解决后: add + commit；放弃: op=reset mode=hard ref=HEAD（或 merge_abort）"
-    return render(result, diagnosis, body)
+    return render(result, diagnosis, body, repo=str(repo))
