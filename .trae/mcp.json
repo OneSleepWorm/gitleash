@@ -9,8 +9,7 @@
         "sgit"
       ],
       "env": {
-        "SGIT_ROOT": "/home/yuhao/Documents/Trae-CN/temp_20261224_01",
-        "SGIT_PROFILE": "dev"
+        "SGIT_ROOT": "/home/yuhao/Documents/Trae-CN/temp_20261224_01"
       }
     }
   }

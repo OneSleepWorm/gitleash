@@ -114,10 +114,15 @@ def render_status(info: StatusInfo) -> str:
     return "\n".join(sections)
 
 
-def render(result: GitResult, diagnosis: Diagnosis, body: str | None = None) -> str:
-    """统一返回体：首行状态摘要，其后是正文与 hint。"""
+def render(result: GitResult, diagnosis: Diagnosis, body: str | None = None, repo: str | None = None) -> str:
+    """统一返回体：首行状态摘要，其后是正文与 hint。
+
+    repo 会回显在首行：路径不设边界，至少让调用方看清这次动的是哪个仓库。
+    """
     status = "ok" if result.exit_code == 0 else diagnosis.kind
     header = f"[{result.op}] {status} · exit={result.exit_code} · {result.duration_ms}ms"
+    if repo:
+        header += f" · repo={repo}"
 
     content = (body if body is not None else result.stdout).rstrip()
     chunks = [header]

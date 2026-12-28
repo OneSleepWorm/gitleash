@@ -37,3 +37,13 @@ def test_max_chars_applies(repo):
     cfg = replace(load_config(), max_chars=5)
     result = run_git(cfg, "log", ["log", "-n1", "--stat"], repo=repo, read_only=True)
     assert result.truncated is True
+
+
+def test_env_locator_is_scrubbed(repo, monkeypatch):
+    """GIT_DIR 等变量不能把命令指向别的仓库。"""
+    monkeypatch.setenv("GIT_DIR", "/nonexistent/.git")
+    monkeypatch.setenv("GIT_WORK_TREE", "/nonexistent")
+    cfg = load_config()
+    result = run_git(cfg, "log", ["log", "-n1", "--pretty=%s"], repo=repo, read_only=True)
+    assert result.exit_code == 0
+    assert "chore: init" in result.stdout
