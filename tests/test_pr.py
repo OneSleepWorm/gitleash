@@ -322,3 +322,43 @@ def test_pr_status_ignores_foreign_number(gh_ready, call, monkeypatch, sandbox):
     )
     out = call("pr_status")
     assert "PR #9" in out
+
+
+def test_push_branch_param_uses_that_branch_tip(sandbox, bare_remote, call, repo):
+    """传 branch= 推非当前分支时，记录的 tip 必须是那个分支的，不是 HEAD 的。"""
+    git(repo, "switch", "-c", "feat/other", "main")
+    commit_file(repo, "other.txt", "other\n", "feat: other branch")
+    other_tip = head_of(repo)
+    git(repo, "switch", "chore/work")
+    assert head_of(repo) != other_tip
+
+    out = call("push", branch="feat/other")
+    assert "[push] ok" in out
+    assert git(bare_remote, "rev-parse", "refs/heads/feat/other").stdout.strip() == other_tip
+    state = json.loads((sandbox / ".git" / "sgit" / "pushes.json").read_text(encoding="utf-8"))
+    assert state["feat/other"]["pushed"] == other_tip
+
+
+def test_pr_status_reports_failed_checks(gh_ready, call, monkeypatch):
+    fake_api(
+        monkeypatch,
+        [
+            (
+                ("GET", f"/repos/{SLUG}/pulls?state=all"),
+                [pr_payload(9, head={"ref": "feat/pr-flow", "sha": "abc123"})],
+            ),
+            (
+                ("GET", f"/repos/{SLUG}/commits/abc123/check-runs"),
+                {
+                    "check_runs": [
+                        {"name": "ci", "status": "completed", "conclusion": "failure", "html_url": "https://x/1"},
+                        {"name": "lint", "status": "completed", "conclusion": "success"},
+                    ]
+                },
+            ),
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+        ],
+    )
+    out = call("pr_status")
+    assert "CI: 共 2 项，失败 1" in out
+    assert "失败: ci" in out
