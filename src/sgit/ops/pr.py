@@ -6,7 +6,7 @@
    同名分支里躺着别人的提交，直接拒绝；只有「本地记录里最后一次推送的 tip」等于
    远端 tip 时，才允许 --force-with-lease 改写自己那条分支。
 2. 请求归属：PR 号绑在分支上，记进 .git/sgit/pushes.json（每个克隆一份，不串）。
-   查状态时按记录的号取，号失效才回落到 head 查询，不会把别人的 PR 当成自己的。
+   不传 number 时按分支归属查询；显式传 number 为跨分支只读查询，不给本地写操作建议。
 3. 权限外溢：远端必须是 SGIT_REPO 白名单里的 github.com 仓库，token 只从环境读，
    只打这一个仓库。合并权在人，这里没有 merge / approve。
 """
@@ -288,7 +288,7 @@ def _inline_comments(cfg: Config, slug: str, number: int) -> list[str]:
     return lines
 
 
-def _checks(cfg: Config, slug: str, pr: dict[str, Any]) -> list[str]:
+def _checks(cfg: Config, slug: str, pr: dict[str, Any], *, own: bool = True) -> list[str]:
     """head 提交的 CI 检查结果：被 CI 打回时，agent 要能看到是哪一项红了。"""
     sha = (pr.get("head") or {}).get("sha")
     if pr.get("state") != "open" or not isinstance(sha, str) or not sha:
@@ -318,8 +318,11 @@ def _checks(cfg: Config, slug: str, pr: dict[str, Any]) -> list[str]:
     lines = [f"  CI: 共 {len(runs)} 项，失败 {len(failed)}，进行中 {len(running)}"]
     for run in failed:
         lines.append(f"    - 失败: {run.get('name', _UNKNOWN)}（{run.get('conclusion')}）{run.get('html_url', '')}".rstrip())
-    if failed:
+    if failed and own:
         lines.append("  下一步: 修好失败的检查，commit 后 op=push 更新这个 PR。")
+    elif failed:
+        head_ref = (pr.get("head") or {}).get("ref", _UNKNOWN)
+        lines.append(f"  下一步: 失败项需在该 PR 的分支（{head_ref}）上处理，当前为跨分支只读查看。")
     return lines
 
 
@@ -333,7 +336,8 @@ def _next_steps(pr: dict[str, Any], *, own: bool = True) -> list[str]:
         return ["下一步: PR 已关闭且未合并（被打回）。改完 push 后 op=pr_create 重开一个。"]
     steps = ["下一步: open，等人工审批。sgit 没有 approve / merge 能力。"]
     if pr.get("mergeable_state") == "dirty":
-        steps.append("  有冲突: op=rebase ref=origin/<base> 解决后 op=push force=true。")
+        base_ref = (pr.get("base") or {}).get("ref", _UNKNOWN)
+        steps.append(f"  有冲突: op=rebase ref=origin/{base_ref} 解决后 op=push force=true。")
     if pr.get("draft"):
         steps.append("  当前是 draft，需要人在网页上标记 ready for review。")
     return steps
@@ -468,15 +472,15 @@ def pr_status(p, cfg: Config) -> str:
             if pr is None:
                 raise Refused(f"没有找到 {branch} 的 PR。", "先 op=push 再 op=pr_create，或传 number 按编号查。")
         head = pr.get("head") or {}
-        head_repo = (head.get("repo") or {}).get("full_name")
+        head_repo = (head.get("repo") or {}).get("full_name") or ""
         own = (
             head.get("ref") is not None
             and head.get("ref") == current_branch(cfg, repo)
-            and (head_repo is None or head_repo.lower() == slug.lower())
+            and head_repo.lower() == slug.lower()
         )
         lines = [
             _summary(pr),
-            *_checks(cfg, slug, pr),
+            *_checks(cfg, slug, pr, own=own),
             *_feedback(cfg, slug, pr.get("number")),
             *_next_steps(pr, own=own),
         ]

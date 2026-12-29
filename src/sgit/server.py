@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from mcp.server import MCPServer
+from pydantic import StrictInt
 
 from .config import load_config
 from .ops import net, pr, read, write
@@ -130,7 +131,7 @@ def sgit(
     force: bool = False,
     title: str | None = None,
     body: str | None = None,
-    number: int | None = None,
+    number: StrictInt | None = None,
 ) -> str:
     """执行一个 git 操作。
 

@@ -197,7 +197,7 @@ def pr_payload(number=7, **overrides):
         "mergeable_state": "clean",
         "title": "feat: prepare pr",
         "html_url": f"https://github.com/{SLUG}/pull/{number}",
-        "head": {"ref": "feat/pr-flow"},
+        "head": {"ref": "feat/pr-flow", "repo": {"full_name": SLUG}},
         "base": {"ref": "main"},
         "review_comments": 0,
     }
@@ -490,3 +490,29 @@ def test_excerpt_preserves_code_spans():
     from sgit.ops.pr import _excerpt
 
     assert _excerpt("比较 `a < b > c` 与 <b>粗体</b>") == "比较 `a < b > c` 与 粗体"
+
+
+def test_pr_status_deleted_fork_repo_is_foreign(gh_ready, call, monkeypatch):
+    """fork 源仓库被删时 head.repo 为 null，不能因此放宽归属判断。"""
+    fake_api(
+        monkeypatch,
+        [
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+            (("GET", f"/repos/{SLUG}/pulls/9"),
+             pr_payload(9, head={"ref": "feat/pr-flow", "repo": None})),
+        ],
+    )
+    out = call("pr_status", number=9)
+    assert "仅供查看" in out
+
+
+def test_mcp_number_rejects_bool():
+    """MCP 参数校验层必须拒绝 number=True，不能强转成 PR #1。"""
+    import asyncio
+
+    from sgit.server import mcp
+
+    with pytest.raises(Exception, match="."):
+        asyncio.run(
+            mcp._tool_manager.call_tool("sgit", {"op": "pr_status", "number": True}, None)
+        )
