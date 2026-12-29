@@ -440,3 +440,41 @@ def test_pr_status_rejects_invalid_number(gh_ready, call, monkeypatch):
     out = call("pr_status", number=0)
     assert "rejected" in out
     assert "编号" in out
+
+
+def test_pr_status_inline_comment_strips_html(gh_ready, call, monkeypatch):
+    """审查 AI 的评论以 HTML 标记开头时，摘要必须先剥标记再截断。"""
+    body = "<!-- coderabbit --><details><summary>Minor</summary></details> " + "x" * 300 + " 真正的意见在这里"
+    fake_api(
+        monkeypatch,
+        [
+            (("GET", f"/repos/{SLUG}/pulls/9/comments"), [
+                {"user": {"login": "coderabbitai[bot]"}, "path": "a.py", "line": 1, "body": body},
+            ]),
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+            (("GET", f"/repos/{SLUG}/pulls/9"), pr_payload(9)),
+        ],
+    )
+    out = call("pr_status", number=9)
+    assert "<!--" not in out
+    assert "<details>" not in out
+
+
+def test_pr_status_rejects_bool_number(gh_ready, call, monkeypatch):
+    fake_api(monkeypatch, [])
+    out = call("pr_status", number=True)
+    assert "rejected" in out
+
+
+def test_pr_status_foreign_pr_next_steps_readonly(gh_ready, call, monkeypatch):
+    """按编号查别人的 PR 时，下一步不能误导本地写操作。"""
+    fake_api(
+        monkeypatch,
+        [
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+            (("GET", f"/repos/{SLUG}/pulls/9"), pr_payload(9, head={"ref": "feat/other"})),
+        ],
+    )
+    out = call("pr_status", number=9)
+    assert "仅供查看" in out
+    assert "op=push" not in out

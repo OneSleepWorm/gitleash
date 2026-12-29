@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -212,6 +213,18 @@ def _summary(pr: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _excerpt(body: Any, limit: int = 200) -> str:
+    """评论摘要：先剥掉 HTML 注释与标签再截断。
+
+    审查 AI 的评论正文常以一大段 HTML 标记开头，直接截断前 200 字
+    截到的全是标记，真正的意见反而看不见。
+    """
+    text = body if isinstance(body, str) else ""
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return " ".join(text.split())[:limit] or "(无正文)"
+
+
 def _feedback(cfg: Config, slug: str, number: Any) -> list[str]:
     """最近几条 review 摘要：被打回时至少要能看到理由。"""
     if not isinstance(number, int):
@@ -226,7 +239,7 @@ def _feedback(cfg: Config, slug: str, number: Any) -> list[str]:
     lines = [f"  评审: 共 {len(reviews)} 条，最近 {min(3, len(reviews))} 条"]
     for review in reviews[-3:]:
         author = (review.get("user") or {}).get("login", _UNKNOWN)
-        text = " ".join((review.get("body") or "").split())[:200] or "(无正文)"
+        text = _excerpt(review.get("body"))
         lines.append(f"    - {review.get('state', _UNKNOWN)} @{author}: {text}")
     lines += _inline_comments(cfg, slug, number)
     return lines
@@ -247,7 +260,7 @@ def _inline_comments(cfg: Config, slug: str, number: int) -> list[str]:
         author = (comment.get("user") or {}).get("login", _UNKNOWN)
         path = comment.get("path", _UNKNOWN)
         line = comment.get("line") or comment.get("original_line") or _UNKNOWN
-        text = " ".join((comment.get("body") or "").split())[:200] or "(无正文)"
+        text = _excerpt(comment.get("body"))
         lines.append(f"    - {path}:{line} @{author}: {text}")
     return lines
 
@@ -287,7 +300,9 @@ def _checks(cfg: Config, slug: str, pr: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _next_steps(pr: dict[str, Any]) -> list[str]:
+def _next_steps(pr: dict[str, Any], *, own: bool = True) -> list[str]:
+    if not own:
+        return ["下一步: 这不是当前分支的 PR，仅供查看；本地写操作请先切到对应分支。"]
     if pr.get("merged"):
         return ["下一步: 已合并。可 op=branch_delete 清理本地分支，op=pull 同步 base。"]
     if pr.get("state") == "closed":
@@ -410,7 +425,7 @@ def pr_status(p, cfg: Config) -> str:
         slug, owner = _guard(cfg, p, repo, allow_local=False)
         assert slug and owner
         if p.number is not None:
-            if not isinstance(p.number, int) or p.number <= 0:
+            if type(p.number) is not int or p.number <= 0:
                 raise Refused(f"PR 编号 {p.number!r} 无效。", "number 传正整数，如 number=4；或不传，查当前分支的 PR。")
             pr = github.call(cfg, "GET", f"{github.repo_path(slug)}/pulls/{p.number}")
             if not isinstance(pr, dict) or pr.get("number") != p.number:
@@ -420,7 +435,14 @@ def pr_status(p, cfg: Config) -> str:
             pr = _find_pr(cfg, repo, slug, owner, branch)
             if pr is None:
                 raise Refused(f"没有找到 {branch} 的 PR。", "先 op=push 再 op=pr_create，或传 number 按编号查。")
-        lines = [_summary(pr), *_checks(cfg, slug, pr), *_feedback(cfg, slug, pr.get("number")), *_next_steps(pr)]
+        head_ref = (pr.get("head") or {}).get("ref")
+        own = head_ref is not None and head_ref == current_branch(cfg, repo)
+        lines = [
+            _summary(pr),
+            *_checks(cfg, slug, pr),
+            *_feedback(cfg, slug, pr.get("number")),
+            *_next_steps(pr, own=own),
+        ]
         return _ok("pr_status", "\n".join(lines), repo)
     except Refused as exc:
         return _reject("pr_status", exc)
