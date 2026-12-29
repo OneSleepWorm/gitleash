@@ -1,7 +1,8 @@
 """sgit：面向受限子代理的 Git MCP server。
 
 没有权限档位：能做什么由代码里注册的 op 决定，改不了。
-网络只保留读操作（clone/fetch/pull/ls_remote），push 不实现——发布权在人。
+远端写只有「推分支 + 开 PR + 查 PR 状态」三个口子，且只对 SGIT_REPO 白名单仓库生效；
+合并权在人，sgit 不实现 merge / approve。
 """
 
 from __future__ import annotations
@@ -11,17 +12,19 @@ from dataclasses import dataclass, replace
 from mcp.server import MCPServer
 
 from .config import load_config
-from .ops import net, read, write
+from .ops import net, pr, read, write
 
 mcp = MCPServer(
     "sgit",
     instructions=(
         "本地 Git 操作工具。所有 git 动作都通过 sgit 一个工具完成，用 op 选择动作。"
         "本地改动不设边界：路径任意、reset --hard / clean -fdx 都可用。"
-        "远端只有读能力：clone/fetch/pull/ls_remote；没有 push，发布与开 PR 由人负责。"
+        "远端读：clone/fetch/pull/ls_remote。远端写：push 分支、pr_create 开 PR、pr_status 查 PR，"
+        "只对 SGIT_REPO 白名单仓库生效。"
+        "push 前会探测远端同名分支：远端有你没有的提交就报错，此时换 slug 开关分支，不要强推。"
         "提交受 PR 规范硬约束：不能直接提交到 main/master，必须 switch 到 <type>/<slug> 分支；"
-        "提交信息必须是 Conventional Commits；凭据文件与超大文件会被拒绝。"
-        "交回前用 op=check 自检。"
+        "提交信息与 PR 标题都必须是 Conventional Commits；凭据文件与超大文件会被拒绝。"
+        "合并与审批由人负责，sgit 没有合并能力。交回前用 op=check 自检。"
     ),
 )
 
@@ -44,6 +47,8 @@ class Params:
     limit: int = 20
     max_chars: int | None = None
     force: bool = False
+    title: str | None = None
+    body: str | None = None
 
 
 _READ_OPS = {
@@ -92,6 +97,9 @@ _NET_OPS = {
     "fetch": net.fetch,
     "ls_remote": net.ls_remote,
     "pull": net.pull,
+    "push": pr.push,
+    "pr_create": pr.pr_create,
+    "pr_status": pr.pr_status,
 }
 
 _HANDLERS = {**_READ_OPS, **_WRITE_OPS, **_NET_OPS}
@@ -119,6 +127,8 @@ def sgit(
     limit: int = 20,
     max_chars: int | None = None,
     force: bool = False,
+    title: str | None = None,
+    body: str | None = None,
 ) -> str:
     """执行一个 git 操作。
 
@@ -129,7 +139,8 @@ def sgit(
             switch, restore, reset, merge, merge_abort, rebase, rebase_abort,
             clean, stash_save, stash_pop, stash_list, stash_drop,
             tag_create, tag_delete, remote_add, remote_remove
-      网络: fetch, ls_remote, pull（没有 push）
+      远端读: fetch, ls_remote, pull
+      远端写: push, pr_create, pr_status（只对 SGIT_REPO 白名单仓库）
 
     常用参数组合：
       status                     查看工作区与分支状态
@@ -140,6 +151,9 @@ def sgit(
       switch branch="feat/x" start_point="main"   新建并切换（分支名受规范校验）
       clone url="<repo>" dest="agents/a1/proj"    克隆到自己的目录
       rebase ref="main"          把当前分支重放到 main 上（冲突时返回清单）
+      push                       推当前分支；远端同名分支有你没有的提交就报错
+      pr_create title="feat: x" body="..."        开 PR（head=当前分支，base=SGIT_BASE）
+      pr_status                  查自己的 PR：state / merged / mergeable / 最近评审
       check ref="main"           交回前自检：分支名、提交信息、线性历史、差异非空
 
     repo/dest 相对 SGIT_ROOT（缺省为当前目录），也可传绝对路径。
@@ -162,6 +176,8 @@ def sgit(
         limit=limit,
         max_chars=max_chars,
         force=force,
+        title=title,
+        body=body,
     )
     return handle(params)
 

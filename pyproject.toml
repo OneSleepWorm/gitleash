@@ -1,6 +1,6 @@
 [project]
 name = "sgit"
-version = "1.1.0"
+version = "1.2.0"
 description = "MCP server exposing git operations for restricted sub-agents"
 requires-python = ">=3.12"
 dependencies = ["mcp>=2.4,<3"]

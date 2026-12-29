@@ -4,24 +4,29 @@
 
 子任务代理（Explore 等）没有 Shell 权限，无法执行 git 命令，导致在 Git 项目中只能读文件、不能查状态/看 diff/提交。本项目实现一个 stdio MCP server `sgit`，把 git 操作封装成一个 MCP 工具，供受限代理调用。
 
-**定位（V1.1）**：不是沙箱，也不是权限系统。三句话：
+**定位（V1.2）**：不是沙箱，也不是权限系统。四句话：
 
 1. **本地随便玩** —— 路径任意、`reset --hard`、`clean -fdx`、`branch -D` 都放开。本地破坏与远端无关，由调用方自负。
-2. **远端没有钥匙** —— 只保留读操作；`push` 在代码里不存在。进程只带只读凭据，物理上也不具备写权限。
-3. **产出符合 PR 规范** —— 分支命名、提交信息、敏感文件、线性历史由 `policy.py` 硬拦截，保证 agent 交回的分支能直接开 PR。
+2. **远端写只有一条窄路** —— `push` 分支 + `pr_create` 开 PR + `pr_status` 查状态，三个 op，且只对 `SGIT_REPO` 白名单仓库生效。
+3. **合并权在人** —— 没有 merge PR、没有 approve、没有直推保护分支的能力。
+4. **产出符合 PR 规范** —— 分支命名、提交信息、敏感文件、线性历史由 `policy.py` 硬拦截，保证 agent 交回的分支能直接开 PR。
 
 | 决策项 | 结论 |
 |---|---|
 | 本地读写 | 全部按正常 git 行为提供，不加位置/动作限制 |
 | 仓库路径 | `repo` / `dest` 可传任意绝对路径，不设工作区边界 |
-| 网络 | 只读：`clone` / `fetch` / `pull` / `ls_remote`；**不实现 `push`**，发布权在人 |
-| 物理边界 | 只读凭据（read-only deploy key / fine-grained PAT 仅 Contents:Read），服务端拒绝写 |
+| 网络 | 读：`clone` / `fetch` / `pull` / `ls_remote`；写：`push` / `pr_create` / `pr_status` |
+| 远端白名单 | 远端地址必须解析成 `SGIT_REPO` 指定的 `github.com` 仓库，否则一行都不写 |
+| 凭据 | 本人账号 + fine-grained PAT：Contents 读写、Pull requests 读写、Metadata 只读；不给 Administration / Workflows / Secrets |
+| 分支撞名 | 推前 `ls-remote` 探测远端 tip；不认识就报错，不覆盖、不改名、不加前缀 |
+| PR 归属 | PR 号绑到分支，记进 `.git/sgit/pushes.json`；查询按号取，不靠"拉清单挑一个" |
+| 合并 / 审批 | **不做**。sgit 没有 merge、approve、auto-merge |
 | 权限档位 | **取消**。能做什么由代码里注册的 op 决定，没有任何环境变量能改 |
 | PR 规范 | 硬拦截为主，启发式判断只告警；详见第四节 |
 | 历史形态 | 要求线性：不允许多余 merge commit，同步基线用 `rebase` |
-| 提交信息 | Conventional Commits，subject 用英文 |
+| 提交信息 | Conventional Commits，subject 用英文；PR 标题同规范（squash 后就是 main 上的提交） |
 | DCO | 不要求 `Signed-off-by` |
-| 技术栈 | Python 3.12 + uv + 官方 `mcp` SDK 2.x（`from mcp.server import MCPServer`） |
+| 技术栈 | Python 3.12 + uv + 官方 `mcp` SDK 2.x（`from mcp.server import MCPServer`）+ 标准库 `urllib` |
 | 接口形态 | **仅 1 个工具** `sgit`，用 `op` 枚举区分动作 |
 
 ## 二、为什么删掉权限档位
@@ -33,7 +38,9 @@ v1 用 `read/write/network` 三档 + `SGIT_PROFILE` 控制网络。问题在于�
 - `SGIT_PERMISSIONS` 写了非法档位 → 抛裸异常；
 - 返回体还教调用方怎么开权限。
 
-V1.1 把"能不能做"从运行时判断改成**构建期事实**：网络写操作不存在，网络读操作只能靠只读凭据成功。没有任何开关可以打开它。
+V1.1 把"能不能做"从运行时判断改成**构建期事实**：能力集写死在 `_HANDLERS` 里，没有任何开关能打开它。
+
+V1.2 加回远端写时沿用同一条思路：不引入 `SGIT_ALLOW_PUSH=1` 这类开关，而是让"写"只存在三个具体 op 里，并且每个 op 的第一件事是查远端地址是否等于 `SGIT_REPO`。白名单没配 → 写操作全部关闭；配错 → 报错而不是放行。真正的第二道锁在 GitHub 侧：fine-grained PAT 只授权这一个仓库、只给所需权限。
 
 ## 三、能力边界
 
@@ -42,9 +49,10 @@ V1.1 把"能不能做"从运行时判断改成**构建期事实**：网络写操
 | 本地读 | 12 个 op | 含 `check`（交回自检） |
 | 本地写 | 24 个 op | 含 `clone`、`rebase`；破坏性操作不额外拆分 |
 | 网络读 | 3 个 op | `fetch` / `pull` / `ls_remote`；`clone` 在写组 |
-| 网络写 | **无** | `push` 不是 op，调用返回 `unknown op` |
+| 网络写 | 3 个 op | `push` / `pr_create` / `pr_status`；只对白名单仓库 |
+| 合并 / 审批 | **无** | 没有 merge PR、approve、auto-merge、改保护规则的 op |
 | 位置限制 | **无** | 相对 `SGIT_ROOT` 或绝对路径均可 |
-| 规范约束 | 硬拦截 + 告警 | 见第四节，作用于 `commit` / `switch` / `branch_create` / `check` |
+| 规范约束 | 硬拦截 + 告警 | 见第四节，作用于 `commit` / `switch` / `branch_create` / `check` / `push` / `pr_create` |
 
 `sgit` 不读取任何"权限"类环境变量。唯一的运行时配置是行为参数与规范配置：
 
@@ -56,6 +64,23 @@ V1.1 把"能不能做"从运行时判断改成**构建期事实**：网络写操
 | `SGIT_NET_TIMEOUT` | 300 | 网络 op 超时秒数 |
 | `SGIT_MAX_CHARS` | 40000 | 返回体字符上限 |
 | `SGIT_GPG_SIGN` | 0 | 置 1 时不强制关闭签名 |
+| `SGIT_REPO` | 空（=写操作全关） | 白名单仓库 `owner/repo`，远端地址必须与它一致 |
+| `SGIT_BASE` | `SGIT_PROTECTED[0]` | PR 目标分支，必须是保护分支 |
+| `SGIT_GH_TOKEN` / `GH_TOKEN` | 空 | GitHub API token；只从环境读，不进 repr、不回显 |
+
+### 3.1 远端写的三道闸门
+
+远端写是唯一能影响外部的口子，对应三类串味，各一道闸门：
+
+| 风险 | 现象 | 闸门 |
+|---|---|---|
+| 分支撞名 | 两个会话克隆同一仓库，建了同名分支，后者一推就把前者顶掉 | 推前 `ls-remote --heads origin <branch>` 取远端 tip：远端没有 → 建；远端 tip 是本地祖先 → 快进；否则（分叉）先报错，只有「本地记录的最后一次推送 tip」等于远端 tip 时才允许 `--force-with-lease` 改写 |
+| 请求归属 | 统一审批下同时有多个 PR 被打回，agent 不知道该看哪个 | PR 号与分支一起写进 `.git/sgit/pushes.json`（每个克隆一份）；`pr_status` 先按号取，号失效或串到别的分支才回落到 `?head=owner:branch` 查询 |
+| 权限外溢 | 有了 push 入口，sgit 可能被指向别的仓库 | 远端地址解析成 `owner/repo` 后必须等于 `SGIT_REPO`；主机必须是 `github.com`；本地路径远端只放行 push（无对外凭据），不放行 PR |
+
+白名单不配 = 远端写全部关闭；打印出来的所有错误信息都过一遍 token 脱敏。真正兜底的仍然是 GitHub 侧：fine-grained PAT 只授权一个仓库、只给三项权限。
+
+分支撞名的处理原则是**报错不改名**：不自动加 agent-id 前缀，也不自动 `-2`、`-3` 续号，而是让 agent 换 slug 重开分支——因为分支名是 PR 标题之外唯一的语义线索，服务器替它编名字只会让人更看不懂。
 
 ## 四、PR 规范（policy.py）
 
@@ -116,7 +141,8 @@ V1.1 把"能不能做"从运行时判断改成**构建期事实**：网络写操
 ├── src/sgit/
 │   ├── __init__.py
 │   ├── __main__.py             # 入口：mcp.run()（stdio）
-│   ├── config.py               # SGIT_ROOT / PROTECTED / 超时 / 截断 / GPG
+│   ├── config.py               # SGIT_ROOT / PROTECTED / 超时 / 截断 / GPG / REPO / BASE / token
+│   ├── github.py               # GitHub REST 最小客户端：白名单、错误映射、token 脱敏
 │   ├── policy.py               # PR 规范：分支名、提交信息、路径、冲突标记
 │   ├── repo.py                 # 路径解析 + 当前分支 / HEAD / ref 探测
 │   ├── runner.py               # subprocess 执行层：env 清空、超时、stdin、截断
@@ -126,14 +152,16 @@ V1.1 把"能不能做"从运行时判断改成**构建期事实**：网络写操
 │   └── ops/
 │       ├── read.py             # 本地只读 + check
 │       ├── write.py            # 本地写 + clone + rebase
-│       └── net.py              # fetch / ls_remote / pull
+│       ├── net.py              # 网络读：fetch / ls_remote / pull
+│       └── pr.py               # 远端写：push / pr_create / pr_status
 └── tests/
     ├── conftest.py             # 临时目录 + 真实仓库 + 本地 bare 仓库当假远端
     ├── test_runner.py          # 截断、脱敏、超时、env 清空
     ├── test_policy.py          # 规范纯函数 + 硬拦截 + check / rebase
     ├── test_errors.py
     ├── test_ops.py
-    └── test_net.py
+    ├── test_net.py
+    └── test_pr.py              # 撞名探测、白名单、PR 幂等与归属（HTTP 打桩）
 ```
 
 ## 六、工具接口
@@ -157,7 +185,9 @@ V1.1 把"能不能做"从运行时判断改成**构建期事实**：网络写操
 | `stat` | bool=false | diff/show/log 输出 `--stat` |
 | `limit` | int=20 | log / reflog 条数上限 |
 | `max_chars` | int? | 覆盖本次返回体的字符上限 |
-| `force` | bool=false | 各 op 的强制语义（branch -D、tag -f、clean -x、switch -C） |
+| `force` | bool=false | 各 op 的强制语义（branch -D、tag -f、clean -x、switch -C）；`push` 上是"允许 `--force-with-lease` 改写自己那条分支" |
+| `title` | str? | PR 标题（`pr_create`），按提交规范校验 |
+| `body` | str? | PR 正文（`pr_create`） |
 
 v1 的 `no_verify` 已删除：规范工具不给自己留绕过钩子的后门。
 
@@ -209,7 +239,7 @@ v1 的 `no_verify` 已删除：规范工具不给自己留绕过钩子的后门�
 | `remote_add` | `git remote add remote url` | 纯本地配置写 |
 | `remote_remove` | `git remote remove remote` | — |
 
-**网络（3）**
+**网络读（3）**
 
 | op | 命令 | 备注 |
 |---|---|---|
@@ -217,7 +247,17 @@ v1 的 `no_verify` 已删除：规范工具不给自己留绕过钩子的后门�
 | `ls_remote` | `git ls-remote --heads url\|remote` | 探测远端分支 |
 | `pull` | `git pull --no-rebase --no-edit remote branch` | 冲突返回冲突文件清单 |
 
-未知 op → `[error] unknown op` + 可用 op 列表（`push` 也在未知之列）。
+**远端写（3）**
+
+| op | 动作 | 备注 |
+|---|---|---|
+| `push` | `git ls-remote --heads` 探测 → `git push -u remote branch` | 远端 tip 是本地祖先才快进；分叉时只有"本地记录 tip == 远端 tip"才允许 `--force-with-lease=<ref>:<远端 tip>` |
+| `pr_create` | `GET /pulls?state=open&head=owner:branch` → 无则 `POST /pulls` | 幂等：已有未关闭 PR 直接返回，不重复创建；要求远端分支 tip == 本地 HEAD |
+| `pr_status` | `GET /pulls/{n}`，号失效回落 `GET /pulls?state=all&head=owner:branch` | 返回 state / merged / mergeable / draft / 最近 3 条 review |
+
+`pr_create` 的 title 走与 `commit` 相同的 Conventional Commits 校验——squash 合并后它就是 `main` 上的提交标题。三个 op 都在执行前解析远端地址、比对 `SGIT_REPO`；动作本身不写文件、不改保护规则。
+
+未知 op → `[error] unknown op` + 可用 op 列表。
 
 ## 七、执行层（runner）
 
@@ -280,18 +320,21 @@ git -C <repo> \
 | 缺 `user.name/email` | 识别 stderr 给明确提示 |
 | 必填参数缺失 | 前置校验，不执行命令 |
 | 多代理操作同一仓库 | 不做锁管理，靠 `index.lock` 提示引导；推荐每代理独立目录 |
+| 两个克隆撞了同名分支 | 推前探测远端 tip；分叉时报错提示换 slug 或 rebase，不自动强推 |
+| 往保护分支推送 | GitHub 侧拒绝（`protected branch` / `GH006`），归为 error 并提示走 PR |
 | 大仓库输出过大 | `max_chars` 截断 + 缩小范围提示 |
 
 ## 九、验证
 
-**自动化（`uv run pytest -q`，当前 74 项）**
+**自动化（`uv run pytest -q`，当前 98 项）**
 
 - 规范纯函数：分支名四类拒绝、提交信息五类拒绝、敏感文件 / junk 目录 / 大文件、`.env.example` 放行。
 - 硬拦截集成：保护分支提交被拒、坏消息被拒、`.env` 被拒、坏分支名新建被拒。
 - `check`：干净分支通过、保护分支拒绝、空差异拒绝、merge commit 拒绝。
 - `rebase`：重放后 `rev-list --merges` 为空，`check` 通过。
 - 执行层：超时杀进程、截断、脱敏、`GIT_DIR` 被清空后仍作用于 `-C` 目录。
-- 网络：`clone` 到指定目录 / 默认目录、`fetch`、`ls_remote`、`pull` 冲突清单；`push` 返回 unknown op。
+- 网络读：`clone` 到指定目录 / 默认目录、`fetch`、`ls_remote`、`pull` 冲突清单。
+- 远端写：保护分支与非规范分支名被拒、白名单不配 / 配错被拒、同名分支被另一克隆占用时报错、自己分支 rebase 后可 `force`、`pr_create` 幂等、`pr_status` 按记录取号且不认别人分支的号（HTTP 全部打桩，push 打本地裸仓库）。
 - 本地闭环与边界：空仓库、detached HEAD、中文空格文件名、stash、reset --hard、clean -x。
 
 **CI**：`.github/workflows/ci.yml` 跑 `uv sync --frozen` → `uv build` → `ruff check` → `mypy src` → `pytest`。
@@ -300,7 +343,8 @@ git -C <repo> \
 
 **不做**
 
-- `push`、PR 创建、CI 结果读取：发布权在人。
+- 合并 PR、审批、auto-merge、修改分支保护规则：合并权在人。
+- CI 状态读取（`check-runs` / combined status）：需要额外 Checks / Statuses 权限，sgit 不为此扩权，状态看网页。
 - cherry-pick、bisect、worktree、submodule 递归。
 - 任意参数透传通道（会绕过 op 集合）。
 - Streamable HTTP 传输。
@@ -308,7 +352,9 @@ git -C <repo> \
 **已知限制（接受）**
 
 - agent 有文件写权限时，可以往 `.git/config` 写 `filter.*.clean` 之类，下一次 git 调用即执行代码。sgit 不拦，边界在 OS 沙箱。
-- 全局 `~/.gitconfig` 的 `url.*.insteadOf`、`credential.helper` 仍生效，可能改变推送/拉取的实际地址。
+- 全局 `~/.gitconfig` 的 `url.*.insteadOf`、`credential.helper` 仍生效，可能改变推送/拉取的实际地址。白名单校验看的是 `remote get-url`，所以 insteadOf 之后的地址才是判定对象。
+- push 的 git 凭据走 credential helper / SSH，sgit 不替调用方保管；API token 只用于 REST。
+- 分支归属靠本地 `.git/sgit/pushes.json`。换机器或删掉该文件后，"这条分支是不是我的"只能靠远端祖先关系判断，分叉时一律保守拒绝。
 - 规范只能校验格式（type 前缀、长度、空词），无法校验 subject 是否为英文、是否说清了改动。
 - 同一目录并发操作仍靠 `index.lock` 报错提示，无串行化。
 
@@ -316,4 +362,6 @@ git -C <repo> \
 
 1. `mcp` 2.x 的 `MCPServer.run()` 默认 stdio。
 2. `SGIT_ROOT` 默认取 server 进程 cwd；Trae 拉起 MCP 时在 `.trae/mcp.json` 显式指定。
-3. 只读凭据由使用方在 GitHub 侧生成（read-only deploy key 或 fine-grained PAT 仅 Contents:Read），sgit 不管理凭据。
+3. 凭据由使用方准备：fine-grained PAT（Contents 读写 + Pull requests 读写 + Metadata 只读，且只勾选白名单仓库）经 `SGIT_GH_TOKEN` 注入；push 用的 git 凭据交给 credential helper / SSH，sgit 既不落盘也不回显。
+4. `SGIT_REPO` 由使用方在 `.trae/mcp.json` 里显式配置；不配即等于关闭远端写。
+5. 仓库在 GitHub 侧已开分支保护（必须走 PR），sgit 只负责把分支推到"能开 PR"的状态，不代替保护规则。
