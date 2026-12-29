@@ -49,6 +49,7 @@ class Params:
     force: bool = False
     title: str | None = None
     body: str | None = None
+    number: int | None = None
 
 
 _READ_OPS = {
@@ -129,6 +130,7 @@ def sgit(
     force: bool = False,
     title: str | None = None,
     body: str | None = None,
+    number: int | None = None,
 ) -> str:
     """执行一个 git 操作。
 
@@ -153,7 +155,7 @@ def sgit(
       rebase ref="main"          把当前分支重放到 main 上（冲突时返回清单）
       push                       推当前分支；远端同名分支有你没有的提交就报错
       pr_create title="feat: x" body="..."        开 PR（head=当前分支，base=SGIT_BASE）
-      pr_status                  查自己的 PR：state / merged / mergeable / 最近评审
+      pr_status [number=4]       查 PR：state / merged / mergeable / CI / 评审与行内评论；不传 number 查当前分支的 PR
       check ref="main"           交回前自检：分支名、提交信息、线性历史、差异非空
 
     repo/dest 相对 SGIT_ROOT（缺省为当前目录），也可传绝对路径。
@@ -178,6 +180,7 @@ def sgit(
         force=force,
         title=title,
         body=body,
+        number=number,
     )
     return handle(params)
 

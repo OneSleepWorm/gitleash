@@ -219,15 +219,36 @@ def _feedback(cfg: Config, slug: str, number: Any) -> list[str]:
     try:
         reviews = github.call(cfg, "GET", f"{github.repo_path(slug)}/pulls/{number}/reviews?per_page=100")
     except github.GithubError as exc:
-        return [f"  评审: 读不到（{exc.kind}）"]
+        return [f"  评审: 读不到（{exc.kind}）", *_inline_comments(cfg, slug, number)]
     if not isinstance(reviews, list) or not reviews:
-        return ["  评审: 还没有 review"]
+        return ["  评审: 还没有 review", *_inline_comments(cfg, slug, number)]
 
     lines = [f"  评审: 共 {len(reviews)} 条，最近 {min(3, len(reviews))} 条"]
     for review in reviews[-3:]:
         author = (review.get("user") or {}).get("login", _UNKNOWN)
         text = " ".join((review.get("body") or "").split())[:200] or "(无正文)"
         lines.append(f"    - {review.get('state', _UNKNOWN)} @{author}: {text}")
+    lines += _inline_comments(cfg, slug, number)
+    return lines
+
+
+def _inline_comments(cfg: Config, slug: str, number: int) -> list[str]:
+    """行内评论：审查 AI 的具体发现都在这里，被打回时要能看到哪一行有什么问题。"""
+    try:
+        comments = github.call(
+            cfg, "GET", f"{github.repo_path(slug)}/pulls/{number}/comments?per_page=100"
+        )
+    except github.GithubError as exc:
+        return [f"  行内评论: 读不到（{exc.kind}）"]
+    if not isinstance(comments, list) or not comments:
+        return ["  行内评论: 无"]
+    lines = [f"  行内评论: 共 {len(comments)} 条，最近 {min(5, len(comments))} 条"]
+    for comment in comments[-5:]:
+        author = (comment.get("user") or {}).get("login", _UNKNOWN)
+        path = comment.get("path", _UNKNOWN)
+        line = comment.get("line") or comment.get("original_line") or _UNKNOWN
+        text = " ".join((comment.get("body") or "").split())[:200] or "(无正文)"
+        lines.append(f"    - {path}:{line} @{author}: {text}")
     return lines
 
 
@@ -386,12 +407,19 @@ def pr_create(p, cfg: Config) -> str:
 def pr_status(p, cfg: Config) -> str:
     repo = resolve_path(cfg, p.repo)
     try:
-        branch = _work_branch(cfg, p, repo)
         slug, owner = _guard(cfg, p, repo, allow_local=False)
         assert slug and owner
-        pr = _find_pr(cfg, repo, slug, owner, branch)
-        if pr is None:
-            raise Refused(f"没有找到 {branch} 的 PR。", "先 op=push 再 op=pr_create。")
+        if p.number is not None:
+            if not isinstance(p.number, int) or p.number <= 0:
+                raise Refused(f"PR 编号 {p.number!r} 无效。", "number 传正整数，如 number=4；或不传，查当前分支的 PR。")
+            pr = github.call(cfg, "GET", f"{github.repo_path(slug)}/pulls/{p.number}")
+            if not isinstance(pr, dict) or pr.get("number") != p.number:
+                raise Refused(f"没有找到 PR #{p.number}。", "确认编号无误，或不传 number 查当前分支的 PR。")
+        else:
+            branch = _work_branch(cfg, p, repo)
+            pr = _find_pr(cfg, repo, slug, owner, branch)
+            if pr is None:
+                raise Refused(f"没有找到 {branch} 的 PR。", "先 op=push 再 op=pr_create，或传 number 按编号查。")
         lines = [_summary(pr), *_checks(cfg, slug, pr), *_feedback(cfg, slug, pr.get("number")), *_next_steps(pr)]
         return _ok("pr_status", "\n".join(lines), repo)
     except Refused as exc:

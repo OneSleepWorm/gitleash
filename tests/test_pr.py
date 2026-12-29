@@ -174,6 +174,8 @@ def fake_api(monkeypatch, table):
         for (want_method, prefix), value in table:
             if method == want_method and path.startswith(prefix):
                 return value
+        if method == "GET" and "/comments" in path:
+            return []
         raise AssertionError(f"未预期的请求: {method} {path}")
 
     monkeypatch.setattr(github, "call", _call)
@@ -410,3 +412,31 @@ def test_github_call_translates_body_read_timeout(monkeypatch):
     with pytest.raises(github.GithubError) as caught:
         github.call(load_config(), "GET", "/repos/o/r")
     assert caught.value.kind == "network"
+
+
+def test_pr_status_by_number_shows_inline_comments(gh_ready, call, monkeypatch):
+    """传 number 时按编号查，不依赖当前分支；行内评论要能看到文件与行号。"""
+    fake_api(
+        monkeypatch,
+        [
+            (("GET", f"/repos/{SLUG}/pulls/9/comments"), [
+                {"user": {"login": "coderabbitai[bot]"}, "path": "src/sgit/ops/pr.py",
+                 "line": 240, "body": "Handle pagination before reporting totals."},
+            ]),
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+            (("GET", f"/repos/{SLUG}/pulls/9"), pr_payload(9)),
+        ],
+    )
+    call("switch", branch="main")
+    out = call("pr_status", number=9)
+    assert "PR #9" in out
+    assert "行内评论: 共 1 条" in out
+    assert "src/sgit/ops/pr.py:240" in out
+    assert "pagination" in out
+
+
+def test_pr_status_rejects_invalid_number(gh_ready, call, monkeypatch):
+    fake_api(monkeypatch, [])
+    out = call("pr_status", number=0)
+    assert "rejected" in out
+    assert "编号" in out
