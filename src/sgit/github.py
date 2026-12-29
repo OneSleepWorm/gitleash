@@ -98,6 +98,14 @@ def call(cfg: Config, method: str, path: str, payload: dict[str, Any] | None = N
             f"连不上 api.github.com：{exc.reason}",
             "检查网络或代理；本地 git op 不受影响。",
         ) from None
+    except TimeoutError:
+        # 响应头已到、正文卡住时 read() 抛裸 TimeoutError，同样翻译成 network，
+        # 让调用方走降级路径，而不是整个 op 崩掉。
+        raise GithubError(
+            "network",
+            "api.github.com 响应超时。",
+            "检查网络或代理，稍后重试；本地 git op 不受影响。",
+        ) from None
 
     if not raw:
         return {}

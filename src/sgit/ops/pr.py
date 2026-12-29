@@ -159,10 +159,13 @@ def _guard_base(cfg: Config) -> None:
         )
 
 
-def _head_sha(cfg: Config, repo: Path) -> str:
-    probe = run_git(cfg, "rev_parse", ["rev-parse", "HEAD"], repo=repo, read_only=True)
+def _branch_sha(cfg: Config, repo: Path, branch: str) -> str:
+    """目标分支自己的 tip。branch 参数可以不是当前分支，不能拿 HEAD 代替。"""
+    probe = run_git(
+        cfg, "rev_parse", ["rev-parse", "--verify", f"refs/heads/{branch}"], repo=repo, read_only=True
+    )
     if probe.exit_code != 0:
-        raise Refused("当前分支还没有任何提交。", "先 op=commit 再推。")
+        raise Refused(f"本地没有分支 {branch!r}，或它还没有任何提交。", "先 op=switch 建分支、op=commit 再推。")
     return probe.stdout.strip()
 
 
@@ -228,6 +231,41 @@ def _feedback(cfg: Config, slug: str, number: Any) -> list[str]:
     return lines
 
 
+def _checks(cfg: Config, slug: str, pr: dict[str, Any]) -> list[str]:
+    """head 提交的 CI 检查结果：被 CI 打回时，agent 要能看到是哪一项红了。"""
+    sha = (pr.get("head") or {}).get("sha")
+    if pr.get("state") != "open" or not isinstance(sha, str) or not sha:
+        return []
+    runs: list[dict[str, Any]] = []
+    try:
+        page = 1
+        while True:
+            data = github.call(
+                cfg, "GET", f"{github.repo_path(slug)}/commits/{sha}/check-runs?per_page=100&page={page}"
+            )
+            batch = data.get("check_runs") if isinstance(data, dict) else None
+            if not isinstance(batch, list) or not batch:
+                break
+            runs.extend(batch)
+            total = data.get("total_count") if isinstance(data, dict) else None
+            if not isinstance(total, int) or len(runs) >= total:
+                break
+            page += 1
+    except github.GithubError as exc:
+        return [f"  CI: 读不到（{exc.kind}）"]
+    if not runs:
+        return ["  CI: 还没有检查结果"]
+
+    failed = [r for r in runs if r.get("conclusion") in {"failure", "timed_out", "cancelled", "action_required"}]
+    running = [r for r in runs if r.get("status") != "completed"]
+    lines = [f"  CI: 共 {len(runs)} 项，失败 {len(failed)}，进行中 {len(running)}"]
+    for run in failed:
+        lines.append(f"    - 失败: {run.get('name', _UNKNOWN)}（{run.get('conclusion')}）{run.get('html_url', '')}".rstrip())
+    if failed:
+        lines.append("  下一步: 修好失败的检查，commit 后 op=push 更新这个 PR。")
+    return lines
+
+
 def _next_steps(pr: dict[str, Any]) -> list[str]:
     if pr.get("merged"):
         return ["下一步: 已合并。可 op=branch_delete 清理本地分支，op=pull 同步 base。"]
@@ -250,7 +288,7 @@ def push(p, cfg: Config) -> str:
         _usable_branch(cfg, branch)
         _guard(cfg, p, repo, allow_local=True)
 
-        local = _head_sha(cfg, repo)
+        local = _branch_sha(cfg, repo, branch)
         remote_sha = _remote_head(cfg, p, repo, branch)
         last = _record(_load(cfg, repo), branch)
 
@@ -305,13 +343,13 @@ def pr_create(p, cfg: Config) -> str:
         _guard_base(cfg)
         title = _pr_title(p)
 
-        local = _head_sha(cfg, repo)
+        local = _branch_sha(cfg, repo, branch)
         remote_sha = _remote_head(cfg, p, repo, branch)
         if remote_sha is None:
             raise Refused(f"远端还没有 {branch} 分支。", "先 op=push 把分支推上去。")
         if remote_sha != local:
             raise Refused(
-                f"远端 {branch} 在 {remote_sha[:7]}，本地 HEAD 在 {local[:7]}，内容不一致。",
+                f"远端 {branch} 在 {remote_sha[:7]}，本地 {branch} 在 {local[:7]}，内容不一致。",
                 "先 op=push（确认只改自己分支时可 force=true）再开 PR。",
             )
 
@@ -354,7 +392,7 @@ def pr_status(p, cfg: Config) -> str:
         pr = _find_pr(cfg, repo, slug, owner, branch)
         if pr is None:
             raise Refused(f"没有找到 {branch} 的 PR。", "先 op=push 再 op=pr_create。")
-        lines = [_summary(pr), *_feedback(cfg, slug, pr.get("number")), *_next_steps(pr)]
+        lines = [_summary(pr), *_checks(cfg, slug, pr), *_feedback(cfg, slug, pr.get("number")), *_next_steps(pr)]
         return _ok("pr_status", "\n".join(lines), repo)
     except Refused as exc:
         return _reject("pr_status", exc)

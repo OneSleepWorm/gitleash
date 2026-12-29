@@ -322,3 +322,91 @@ def test_pr_status_ignores_foreign_number(gh_ready, call, monkeypatch, sandbox):
     )
     out = call("pr_status")
     assert "PR #9" in out
+
+
+def test_push_branch_param_uses_that_branch_tip(sandbox, bare_remote, call, repo):
+    """传 branch= 推非当前分支时，记录的 tip 必须是那个分支的，不是 HEAD 的。"""
+    git(repo, "switch", "-c", "feat/other", "main")
+    commit_file(repo, "other.txt", "other\n", "feat: other branch")
+    other_tip = head_of(repo)
+    git(repo, "switch", "chore/work")
+    assert head_of(repo) != other_tip
+
+    out = call("push", branch="feat/other")
+    assert "[push] ok" in out
+    assert git(bare_remote, "rev-parse", "refs/heads/feat/other").stdout.strip() == other_tip
+    state = json.loads((sandbox / ".git" / "sgit" / "pushes.json").read_text(encoding="utf-8"))
+    assert state["feat/other"]["pushed"] == other_tip
+
+
+def test_pr_status_reports_failed_checks(gh_ready, call, monkeypatch):
+    fake_api(
+        monkeypatch,
+        [
+            (
+                ("GET", f"/repos/{SLUG}/pulls?state=all"),
+                [pr_payload(9, head={"ref": "feat/pr-flow", "sha": "abc123"})],
+            ),
+            (
+                ("GET", f"/repos/{SLUG}/commits/abc123/check-runs"),
+                {
+                    "check_runs": [
+                        {"name": "ci", "status": "completed", "conclusion": "failure", "html_url": "https://x/1"},
+                        {"name": "lint", "status": "completed", "conclusion": "success"},
+                    ]
+                },
+            ),
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+        ],
+    )
+    out = call("pr_status")
+    assert "CI: 共 2 项，失败 1" in out
+    assert "失败: ci" in out
+
+
+def test_pr_status_counts_checks_beyond_first_page(gh_ready, call, monkeypatch):
+    """检查超过 100 项时必须翻页，失败项不能被第一页的成功淹没。"""
+    ok = {"name": "ci", "status": "completed", "conclusion": "success"}
+    fake_api(
+        monkeypatch,
+        [
+            (
+                ("GET", f"/repos/{SLUG}/pulls?state=all"),
+                [pr_payload(9, head={"ref": "feat/pr-flow", "sha": "abc123"})],
+            ),
+            (
+                ("GET", f"/repos/{SLUG}/commits/abc123/check-runs?per_page=100&page=2"),
+                {"total_count": 101, "check_runs": [{"name": "late", "status": "completed", "conclusion": "failure"}]},
+            ),
+            (
+                ("GET", f"/repos/{SLUG}/commits/abc123/check-runs?per_page=100&page=1"),
+                {"total_count": 101, "check_runs": [dict(ok) for _ in range(100)]},
+            ),
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+        ],
+    )
+    out = call("pr_status")
+    assert "CI: 共 101 项，失败 1" in out
+    assert "失败: late" in out
+
+
+def test_github_call_translates_body_read_timeout(monkeypatch):
+    """响应正文卡住抛的裸 TimeoutError 必须翻译成 GithubError，而不是崩掉 op。"""
+    from sgit.config import load_config
+
+    monkeypatch.setenv("SGIT_GH_TOKEN", FAKE_TOKEN)
+
+    class Stalled:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            raise TimeoutError("stalled")
+
+    monkeypatch.setattr(github.urllib.request, "urlopen", lambda *a, **k: Stalled())
+    with pytest.raises(github.GithubError) as caught:
+        github.call(load_config(), "GET", "/repos/o/r")
+    assert caught.value.kind == "network"
