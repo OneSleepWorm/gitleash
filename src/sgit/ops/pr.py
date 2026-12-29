@@ -236,12 +236,24 @@ def _checks(cfg: Config, slug: str, pr: dict[str, Any]) -> list[str]:
     sha = (pr.get("head") or {}).get("sha")
     if pr.get("state") != "open" or not isinstance(sha, str) or not sha:
         return []
+    runs: list[dict[str, Any]] = []
     try:
-        data = github.call(cfg, "GET", f"{github.repo_path(slug)}/commits/{sha}/check-runs?per_page=100")
+        page = 1
+        while True:
+            data = github.call(
+                cfg, "GET", f"{github.repo_path(slug)}/commits/{sha}/check-runs?per_page=100&page={page}"
+            )
+            batch = data.get("check_runs") if isinstance(data, dict) else None
+            if not isinstance(batch, list) or not batch:
+                break
+            runs.extend(batch)
+            total = data.get("total_count") if isinstance(data, dict) else None
+            if not isinstance(total, int) or len(runs) >= total:
+                break
+            page += 1
     except github.GithubError as exc:
         return [f"  CI: 读不到（{exc.kind}）"]
-    runs = data.get("check_runs") if isinstance(data, dict) else None
-    if not isinstance(runs, list) or not runs:
+    if not runs:
         return ["  CI: 还没有检查结果"]
 
     failed = [r for r in runs if r.get("conclusion") in {"failure", "timed_out", "cancelled", "action_required"}]
