@@ -172,7 +172,12 @@ def fake_api(monkeypatch, table):
     def _call(cfg, method, path, payload=None):
         calls.append((method, path, payload))
         for (want_method, prefix), value in table:
-            if method == want_method and path.startswith(prefix):
+            if method != want_method:
+                continue
+            if "?" in prefix:
+                if path.startswith(prefix):
+                    return value
+            elif path.split("?")[0] == prefix:
                 return value
         if method == "GET" and "/comments" in path:
             return []
@@ -444,7 +449,7 @@ def test_pr_status_rejects_invalid_number(gh_ready, call, monkeypatch):
 
 def test_pr_status_inline_comment_strips_html(gh_ready, call, monkeypatch):
     """审查 AI 的评论以 HTML 标记开头时，摘要必须先剥标记再截断。"""
-    body = "<!-- coderabbit --><details><summary>Minor</summary></details> " + "x" * 300 + " 真正的意见在这里"
+    body = "<!-- " + "x" * 300 + " --><details><summary>Minor</summary></details> 真正的意见在这里"
     fake_api(
         monkeypatch,
         [
@@ -458,6 +463,7 @@ def test_pr_status_inline_comment_strips_html(gh_ready, call, monkeypatch):
     out = call("pr_status", number=9)
     assert "<!--" not in out
     assert "<details>" not in out
+    assert "真正的意见在这里" in out
 
 
 def test_pr_status_rejects_bool_number(gh_ready, call, monkeypatch):
@@ -478,3 +484,9 @@ def test_pr_status_foreign_pr_next_steps_readonly(gh_ready, call, monkeypatch):
     out = call("pr_status", number=9)
     assert "仅供查看" in out
     assert "op=push" not in out
+
+
+def test_excerpt_preserves_code_spans():
+    from sgit.ops.pr import _excerpt
+
+    assert _excerpt("比较 `a < b > c` 与 <b>粗体</b>") == "比较 `a < b > c` 与 粗体"

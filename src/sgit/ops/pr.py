@@ -220,9 +220,34 @@ def _excerpt(body: Any, limit: int = 200) -> str:
     截到的全是标记，真正的意见反而看不见。
     """
     text = body if isinstance(body, str) else ""
+    spans: list[str] = []
+
+    def _keep(match: re.Match[str]) -> str:
+        spans.append(match.group(1))
+        return f"\x00{len(spans) - 1}\x00"
+
+    text = re.sub(r"`([^`]+)`", _keep, text)
     text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
     text = re.sub(r"<[^>]+>", " ", text)
+    for index, span in enumerate(spans):
+        text = text.replace(f"\x00{index}\x00", f"`{span}`")
     return " ".join(text.split())[:limit] or "(无正文)"
+
+
+def _paged(cfg: Config, path: str) -> list[Any]:
+    """翻完所有页再计数：只读第一页会把总数和「最近几条」都报错。"""
+    items: list[Any] = []
+    page = 1
+    while True:
+        sep = "&" if "?" in path else "?"
+        batch = github.call(cfg, "GET", f"{path}{sep}per_page=100&page={page}")
+        if not isinstance(batch, list) or not batch:
+            break
+        items.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return items
 
 
 def _feedback(cfg: Config, slug: str, number: Any) -> list[str]:
@@ -230,7 +255,7 @@ def _feedback(cfg: Config, slug: str, number: Any) -> list[str]:
     if not isinstance(number, int):
         return []
     try:
-        reviews = github.call(cfg, "GET", f"{github.repo_path(slug)}/pulls/{number}/reviews?per_page=100")
+        reviews = _paged(cfg, f"{github.repo_path(slug)}/pulls/{number}/reviews")
     except github.GithubError as exc:
         return [f"  评审: 读不到（{exc.kind}）", *_inline_comments(cfg, slug, number)]
     if not isinstance(reviews, list) or not reviews:
@@ -248,9 +273,7 @@ def _feedback(cfg: Config, slug: str, number: Any) -> list[str]:
 def _inline_comments(cfg: Config, slug: str, number: int) -> list[str]:
     """行内评论：审查 AI 的具体发现都在这里，被打回时要能看到哪一行有什么问题。"""
     try:
-        comments = github.call(
-            cfg, "GET", f"{github.repo_path(slug)}/pulls/{number}/comments?per_page=100"
-        )
+        comments = _paged(cfg, f"{github.repo_path(slug)}/pulls/{number}/comments")
     except github.GithubError as exc:
         return [f"  行内评论: 读不到（{exc.kind}）"]
     if not isinstance(comments, list) or not comments:
@@ -302,7 +325,8 @@ def _checks(cfg: Config, slug: str, pr: dict[str, Any]) -> list[str]:
 
 def _next_steps(pr: dict[str, Any], *, own: bool = True) -> list[str]:
     if not own:
-        return ["下一步: 这不是当前分支的 PR，仅供查看；本地写操作请先切到对应分支。"]
+        head_ref = (pr.get("head") or {}).get("ref", _UNKNOWN)
+        return [f"下一步: 这不是当前分支的 PR（head={head_ref}），仅供查看；本地写操作请先切到对应分支。"]
     if pr.get("merged"):
         return ["下一步: 已合并。可 op=branch_delete 清理本地分支，op=pull 同步 base。"]
     if pr.get("state") == "closed":
@@ -427,7 +451,15 @@ def pr_status(p, cfg: Config) -> str:
         if p.number is not None:
             if type(p.number) is not int or p.number <= 0:
                 raise Refused(f"PR 编号 {p.number!r} 无效。", "number 传正整数，如 number=4；或不传，查当前分支的 PR。")
-            pr = github.call(cfg, "GET", f"{github.repo_path(slug)}/pulls/{p.number}")
+            try:
+                pr = github.call(cfg, "GET", f"{github.repo_path(slug)}/pulls/{p.number}")
+            except github.GithubError as exc:
+                if exc.kind == "not-found":
+                    raise Refused(
+                        f"没有找到 PR #{p.number}（{slug}）。",
+                        "确认编号无误，或不传 number 查当前分支的 PR。",
+                    ) from exc
+                raise
             if not isinstance(pr, dict) or pr.get("number") != p.number:
                 raise Refused(f"没有找到 PR #{p.number}。", "确认编号无误，或不传 number 查当前分支的 PR。")
         else:
@@ -435,8 +467,13 @@ def pr_status(p, cfg: Config) -> str:
             pr = _find_pr(cfg, repo, slug, owner, branch)
             if pr is None:
                 raise Refused(f"没有找到 {branch} 的 PR。", "先 op=push 再 op=pr_create，或传 number 按编号查。")
-        head_ref = (pr.get("head") or {}).get("ref")
-        own = head_ref is not None and head_ref == current_branch(cfg, repo)
+        head = pr.get("head") or {}
+        head_repo = (head.get("repo") or {}).get("full_name")
+        own = (
+            head.get("ref") is not None
+            and head.get("ref") == current_branch(cfg, repo)
+            and (head_repo is None or head_repo.lower() == slug.lower())
+        )
         lines = [
             _summary(pr),
             *_checks(cfg, slug, pr),
