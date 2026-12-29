@@ -172,8 +172,15 @@ def fake_api(monkeypatch, table):
     def _call(cfg, method, path, payload=None):
         calls.append((method, path, payload))
         for (want_method, prefix), value in table:
-            if method == want_method and path.startswith(prefix):
+            if method != want_method:
+                continue
+            if "?" in prefix:
+                if path.startswith(prefix):
+                    return value
+            elif path.split("?")[0] == prefix:
                 return value
+        if method == "GET" and "/comments" in path:
+            return []
         raise AssertionError(f"未预期的请求: {method} {path}")
 
     monkeypatch.setattr(github, "call", _call)
@@ -190,7 +197,7 @@ def pr_payload(number=7, **overrides):
         "mergeable_state": "clean",
         "title": "feat: prepare pr",
         "html_url": f"https://github.com/{SLUG}/pull/{number}",
-        "head": {"ref": "feat/pr-flow"},
+        "head": {"ref": "feat/pr-flow", "repo": {"full_name": SLUG}},
         "base": {"ref": "main"},
         "review_comments": 0,
     }
@@ -410,3 +417,120 @@ def test_github_call_translates_body_read_timeout(monkeypatch):
     with pytest.raises(github.GithubError) as caught:
         github.call(load_config(), "GET", "/repos/o/r")
     assert caught.value.kind == "network"
+
+
+def test_pr_status_by_number_shows_inline_comments(gh_ready, call, monkeypatch):
+    """传 number 时按编号查，不依赖当前分支；行内评论要能看到文件与行号。"""
+    fake_api(
+        monkeypatch,
+        [
+            (("GET", f"/repos/{SLUG}/pulls/9/comments"), [
+                {"user": {"login": "coderabbitai[bot]"}, "path": "src/sgit/ops/pr.py",
+                 "line": 240, "body": "Handle pagination before reporting totals."},
+            ]),
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+            (("GET", f"/repos/{SLUG}/pulls/9"), pr_payload(9)),
+        ],
+    )
+    call("switch", branch="main")
+    out = call("pr_status", number=9)
+    assert "PR #9" in out
+    assert "行内评论: 共 1 条" in out
+    assert "src/sgit/ops/pr.py:240" in out
+    assert "pagination" in out
+
+
+def test_pr_status_rejects_invalid_number(gh_ready, call, monkeypatch):
+    fake_api(monkeypatch, [])
+    out = call("pr_status", number=0)
+    assert "rejected" in out
+    assert "编号" in out
+
+
+def test_pr_status_inline_comment_strips_html(gh_ready, call, monkeypatch):
+    """审查 AI 的评论以 HTML 标记开头时，摘要必须先剥标记再截断。"""
+    body = "<!-- " + "x" * 300 + " --><details><summary>Minor</summary></details> 真正的意见在这里"
+    fake_api(
+        monkeypatch,
+        [
+            (("GET", f"/repos/{SLUG}/pulls/9/comments"), [
+                {"user": {"login": "coderabbitai[bot]"}, "path": "a.py", "line": 1, "body": body},
+            ]),
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+            (("GET", f"/repos/{SLUG}/pulls/9"), pr_payload(9)),
+        ],
+    )
+    out = call("pr_status", number=9)
+    assert "<!--" not in out
+    assert "<details>" not in out
+    assert "真正的意见在这里" in out
+
+
+def test_pr_status_rejects_bool_number(gh_ready, call, monkeypatch):
+    fake_api(monkeypatch, [])
+    out = call("pr_status", number=True)
+    assert "rejected" in out
+
+
+def test_pr_status_foreign_pr_next_steps_readonly(gh_ready, call, monkeypatch):
+    """按编号查别人的 PR 时，下一步不能误导本地写操作。"""
+    fake_api(
+        monkeypatch,
+        [
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+            (("GET", f"/repos/{SLUG}/pulls/9"), pr_payload(9, head={"ref": "feat/other"})),
+        ],
+    )
+    out = call("pr_status", number=9)
+    assert "仅供查看" in out
+    assert "op=push" not in out
+
+
+def test_excerpt_preserves_code_spans():
+    from sgit.ops.pr import _excerpt
+
+    assert _excerpt("比较 `a < b > c` 与 <b>粗体</b>") == "比较 `a < b > c` 与 粗体"
+    assert _excerpt("<!-- `" + "x" * 230 + " --> Actual finding: fix `handler`.") == (
+        "Actual finding: fix `handler`."
+    )
+
+
+def test_pr_status_deleted_fork_repo_is_foreign(gh_ready, call, monkeypatch):
+    """fork 源仓库被删时 head.repo 为 null，不能因此放宽归属判断。"""
+    fake_api(
+        monkeypatch,
+        [
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+            (("GET", f"/repos/{SLUG}/pulls/9"),
+             pr_payload(9, head={"ref": "feat/pr-flow", "repo": None})),
+        ],
+    )
+    out = call("pr_status", number=9)
+    assert "仅供查看" in out
+
+
+def test_mcp_number_rejects_bool():
+    """MCP 参数校验层必须拒绝 number=True，不能强转成 PR #1。"""
+    import asyncio
+
+    from sgit.server import mcp
+
+    with pytest.raises(Exception, match="."):
+        asyncio.run(
+            mcp._tool_manager.call_tool("sgit", {"op": "pr_status", "number": True}, None)
+        )
+
+
+def test_pr_status_same_repo_other_branch_readonly(gh_ready, call, monkeypatch):
+    """同仓库但分支不同，同样是跨分支只读查看。"""
+    fake_api(
+        monkeypatch,
+        [
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+            (("GET", f"/repos/{SLUG}/pulls/9"),
+             pr_payload(9, head={"ref": "feat/other", "repo": {"full_name": SLUG}})),
+        ],
+    )
+    out = call("pr_status", number=9)
+    assert "仅供查看" in out
+    assert "op=push" not in out

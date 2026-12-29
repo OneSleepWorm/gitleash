@@ -6,7 +6,7 @@
    同名分支里躺着别人的提交，直接拒绝；只有「本地记录里最后一次推送的 tip」等于
    远端 tip 时，才允许 --force-with-lease 改写自己那条分支。
 2. 请求归属：PR 号绑在分支上，记进 .git/sgit/pushes.json（每个克隆一份，不串）。
-   查状态时按记录的号取，号失效才回落到 head 查询，不会把别人的 PR 当成自己的。
+   不传 number 时按分支归属查询；显式传 number 为跨分支只读查询，不给本地写操作建议。
 3. 权限外溢：远端必须是 SGIT_REPO 白名单里的 github.com 仓库，token 只从环境读，
    只打这一个仓库。合并权在人，这里没有 merge / approve。
 """
@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -212,26 +213,84 @@ def _summary(pr: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _excerpt(body: Any, limit: int = 200) -> str:
+    """评论摘要：先剥掉 HTML 注释与标签再截断。
+
+    审查 AI 的评论正文常以一大段 HTML 标记开头，直接截断前 200 字
+    截到的全是标记，真正的意见反而看不见。
+    """
+    text = body if isinstance(body, str) else ""
+    # 先删 HTML 注释再保护代码段：注释里若有奇数个反引号，
+    # 会和正文反引号配对，把整段注释当代码段保护起来。
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    spans: list[str] = []
+
+    def _keep(match: re.Match[str]) -> str:
+        spans.append(match.group(1))
+        return f"\x00{len(spans) - 1}\x00"
+
+    text = re.sub(r"`([^`]+)`", _keep, text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    for index, span in enumerate(spans):
+        text = text.replace(f"\x00{index}\x00", f"`{span}`")
+    return " ".join(text.split())[:limit] or "(无正文)"
+
+
+def _paged(cfg: Config, path: str) -> list[Any]:
+    """翻完所有页再计数：只读第一页会把总数和「最近几条」都报错。"""
+    items: list[Any] = []
+    page = 1
+    while True:
+        sep = "&" if "?" in path else "?"
+        batch = github.call(cfg, "GET", f"{path}{sep}per_page=100&page={page}")
+        if not isinstance(batch, list) or not batch:
+            break
+        items.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return items
+
+
 def _feedback(cfg: Config, slug: str, number: Any) -> list[str]:
     """最近几条 review 摘要：被打回时至少要能看到理由。"""
     if not isinstance(number, int):
         return []
     try:
-        reviews = github.call(cfg, "GET", f"{github.repo_path(slug)}/pulls/{number}/reviews?per_page=100")
+        reviews = _paged(cfg, f"{github.repo_path(slug)}/pulls/{number}/reviews")
     except github.GithubError as exc:
-        return [f"  评审: 读不到（{exc.kind}）"]
+        return [f"  评审: 读不到（{exc.kind}）", *_inline_comments(cfg, slug, number)]
     if not isinstance(reviews, list) or not reviews:
-        return ["  评审: 还没有 review"]
+        return ["  评审: 还没有 review", *_inline_comments(cfg, slug, number)]
 
     lines = [f"  评审: 共 {len(reviews)} 条，最近 {min(3, len(reviews))} 条"]
     for review in reviews[-3:]:
         author = (review.get("user") or {}).get("login", _UNKNOWN)
-        text = " ".join((review.get("body") or "").split())[:200] or "(无正文)"
+        text = _excerpt(review.get("body"))
         lines.append(f"    - {review.get('state', _UNKNOWN)} @{author}: {text}")
+    lines += _inline_comments(cfg, slug, number)
     return lines
 
 
-def _checks(cfg: Config, slug: str, pr: dict[str, Any]) -> list[str]:
+def _inline_comments(cfg: Config, slug: str, number: int) -> list[str]:
+    """行内评论：审查 AI 的具体发现都在这里，被打回时要能看到哪一行有什么问题。"""
+    try:
+        comments = _paged(cfg, f"{github.repo_path(slug)}/pulls/{number}/comments")
+    except github.GithubError as exc:
+        return [f"  行内评论: 读不到（{exc.kind}）"]
+    if not isinstance(comments, list) or not comments:
+        return ["  行内评论: 无"]
+    lines = [f"  行内评论: 共 {len(comments)} 条，最近 {min(5, len(comments))} 条"]
+    for comment in comments[-5:]:
+        author = (comment.get("user") or {}).get("login", _UNKNOWN)
+        path = comment.get("path", _UNKNOWN)
+        line = comment.get("line") or comment.get("original_line") or _UNKNOWN
+        text = _excerpt(comment.get("body"))
+        lines.append(f"    - {path}:{line} @{author}: {text}")
+    return lines
+
+
+def _checks(cfg: Config, slug: str, pr: dict[str, Any], *, own: bool = True) -> list[str]:
     """head 提交的 CI 检查结果：被 CI 打回时，agent 要能看到是哪一项红了。"""
     sha = (pr.get("head") or {}).get("sha")
     if pr.get("state") != "open" or not isinstance(sha, str) or not sha:
@@ -261,19 +320,26 @@ def _checks(cfg: Config, slug: str, pr: dict[str, Any]) -> list[str]:
     lines = [f"  CI: 共 {len(runs)} 项，失败 {len(failed)}，进行中 {len(running)}"]
     for run in failed:
         lines.append(f"    - 失败: {run.get('name', _UNKNOWN)}（{run.get('conclusion')}）{run.get('html_url', '')}".rstrip())
-    if failed:
+    if failed and own:
         lines.append("  下一步: 修好失败的检查，commit 后 op=push 更新这个 PR。")
+    elif failed:
+        head_ref = (pr.get("head") or {}).get("ref", _UNKNOWN)
+        lines.append(f"  下一步: 失败项需在该 PR 的分支（{head_ref}）上处理，当前为跨分支只读查看。")
     return lines
 
 
-def _next_steps(pr: dict[str, Any]) -> list[str]:
+def _next_steps(pr: dict[str, Any], *, own: bool = True) -> list[str]:
+    if not own:
+        head_ref = (pr.get("head") or {}).get("ref", _UNKNOWN)
+        return [f"下一步: 这不是当前分支的 PR（head={head_ref}），仅供查看；本地写操作请先切到对应分支。"]
     if pr.get("merged"):
         return ["下一步: 已合并。可 op=branch_delete 清理本地分支，op=pull 同步 base。"]
     if pr.get("state") == "closed":
         return ["下一步: PR 已关闭且未合并（被打回）。改完 push 后 op=pr_create 重开一个。"]
     steps = ["下一步: open，等人工审批。sgit 没有 approve / merge 能力。"]
     if pr.get("mergeable_state") == "dirty":
-        steps.append("  有冲突: op=rebase ref=origin/<base> 解决后 op=push force=true。")
+        base_ref = (pr.get("base") or {}).get("ref", _UNKNOWN)
+        steps.append(f"  有冲突: op=rebase ref=origin/{base_ref} 解决后 op=push force=true。")
     if pr.get("draft"):
         steps.append("  当前是 draft，需要人在网页上标记 ready for review。")
     return steps
@@ -386,13 +452,40 @@ def pr_create(p, cfg: Config) -> str:
 def pr_status(p, cfg: Config) -> str:
     repo = resolve_path(cfg, p.repo)
     try:
-        branch = _work_branch(cfg, p, repo)
         slug, owner = _guard(cfg, p, repo, allow_local=False)
         assert slug and owner
-        pr = _find_pr(cfg, repo, slug, owner, branch)
-        if pr is None:
-            raise Refused(f"没有找到 {branch} 的 PR。", "先 op=push 再 op=pr_create。")
-        lines = [_summary(pr), *_checks(cfg, slug, pr), *_feedback(cfg, slug, pr.get("number")), *_next_steps(pr)]
+        if p.number is not None:
+            if type(p.number) is not int or p.number <= 0:
+                raise Refused(f"PR 编号 {p.number!r} 无效。", "number 传正整数，如 number=4；或不传，查当前分支的 PR。")
+            try:
+                pr = github.call(cfg, "GET", f"{github.repo_path(slug)}/pulls/{p.number}")
+            except github.GithubError as exc:
+                if exc.kind == "not-found":
+                    raise Refused(
+                        f"没有找到 PR #{p.number}（{slug}）。",
+                        "确认编号无误，或不传 number 查当前分支的 PR。",
+                    ) from exc
+                raise
+            if not isinstance(pr, dict) or pr.get("number") != p.number:
+                raise Refused(f"没有找到 PR #{p.number}。", "确认编号无误，或不传 number 查当前分支的 PR。")
+        else:
+            branch = _work_branch(cfg, p, repo)
+            pr = _find_pr(cfg, repo, slug, owner, branch)
+            if pr is None:
+                raise Refused(f"没有找到 {branch} 的 PR。", "先 op=push 再 op=pr_create，或传 number 按编号查。")
+        head = pr.get("head") or {}
+        head_repo = (head.get("repo") or {}).get("full_name") or ""
+        own = (
+            head.get("ref") is not None
+            and head.get("ref") == current_branch(cfg, repo)
+            and head_repo.lower() == slug.lower()
+        )
+        lines = [
+            _summary(pr),
+            *_checks(cfg, slug, pr, own=own),
+            *_feedback(cfg, slug, pr.get("number")),
+            *_next_steps(pr, own=own),
+        ]
         return _ok("pr_status", "\n".join(lines), repo)
     except Refused as exc:
         return _reject("pr_status", exc)
