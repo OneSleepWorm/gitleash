@@ -220,6 +220,9 @@ def _excerpt(body: Any, limit: int = 200) -> str:
     截到的全是标记，真正的意见反而看不见。
     """
     text = body if isinstance(body, str) else ""
+    # 先删 HTML 注释再保护代码段：注释里若有奇数个反引号，
+    # 会和正文反引号配对，把整段注释当代码段保护起来。
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
     spans: list[str] = []
 
     def _keep(match: re.Match[str]) -> str:
@@ -227,7 +230,6 @@ def _excerpt(body: Any, limit: int = 200) -> str:
         return f"\x00{len(spans) - 1}\x00"
 
     text = re.sub(r"`([^`]+)`", _keep, text)
-    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
     text = re.sub(r"<[^>]+>", " ", text)
     for index, span in enumerate(spans):
         text = text.replace(f"\x00{index}\x00", f"`{span}`")

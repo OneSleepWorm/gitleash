@@ -490,6 +490,9 @@ def test_excerpt_preserves_code_spans():
     from sgit.ops.pr import _excerpt
 
     assert _excerpt("比较 `a < b > c` 与 <b>粗体</b>") == "比较 `a < b > c` 与 粗体"
+    assert _excerpt("<!-- `" + "x" * 230 + " --> Actual finding: fix `handler`.") == (
+        "Actual finding: fix `handler`."
+    )
 
 
 def test_pr_status_deleted_fork_repo_is_foreign(gh_ready, call, monkeypatch):
@@ -516,3 +519,18 @@ def test_mcp_number_rejects_bool():
         asyncio.run(
             mcp._tool_manager.call_tool("sgit", {"op": "pr_status", "number": True}, None)
         )
+
+
+def test_pr_status_same_repo_other_branch_readonly(gh_ready, call, monkeypatch):
+    """同仓库但分支不同，同样是跨分支只读查看。"""
+    fake_api(
+        monkeypatch,
+        [
+            (("GET", f"/repos/{SLUG}/pulls/9/reviews"), []),
+            (("GET", f"/repos/{SLUG}/pulls/9"),
+             pr_payload(9, head={"ref": "feat/other", "repo": {"full_name": SLUG}})),
+        ],
+    )
+    out = call("pr_status", number=9)
+    assert "仅供查看" in out
+    assert "op=push" not in out
